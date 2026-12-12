@@ -53,13 +53,13 @@ program define suite_undid, eclass sortpreserve
         quietly egen long `iid' = group(`ivar') if `touse'
         local unitarg `iid'
     }
-    tempname RES DEL DRAWS CELLS ASSN b
+    tempname RES DEL DRAWS CELLS ASSN b DIAG
     local rngstate = c(rngstate)
     quietly set seed `seed'
     local ex = ("`exact'" != "")
     capture noisily mata: _sundid_run("`varlist'","`time'","`sid'","`gvar'", ///
         "`treatment'","`unitarg'","`touse'","`assignments'","`inference'", ///
-        `reps',`ex',1,`null',("`cohortfirst'"!=""),"`RES'","`DEL'","`DRAWS'","`CELLS'","`ASSN'")
+        `reps',`ex',1,`null',("`cohortfirst'"!=""),"`RES'","`DEL'","`DRAWS'","`CELLS'","`ASSN'","`DIAG'")
     local rc = _rc
     quietly set rngstate `rngstate'
     if `rc' exit `rc'
@@ -94,6 +94,8 @@ program define suite_undid, eclass sortpreserve
     ereturn scalar n_cells_used=rowsof(`CELLS')
     ereturn matrix att_st = `CELLS'
     ereturn matrix delete_estimates = `DEL'
+    matrix colnames `DIAG'=cluster_index estimate failed remaining_terms support_changed
+    ereturn matrix deletion_support = `DIAG'
     ereturn matrix ri_statistics = `DRAWS'
     ereturn matrix assignments = `ASSN'
     ereturn local cmd suite_undid
@@ -115,6 +117,132 @@ void _sundid_fail(string scalar message)
 {
     errprintf("%s\n", message)
     _error(3498)
+}
+
+
+struct _sundid_moments {
+    real scalar K
+    real colvector times,n,means
+    real matrix xbar,coef,nullspace,delta
+}
+
+struct _sundid_moments scalar _sundid_prepare(real colvector y, real matrix X,
+    real colvector s, real colvector ti, real colvector times, real colvector a, real scalar kind)
+{
+    struct _sundid_moments scalar P
+    real scalar G,T,q,h,j,i,t,b,preid,postid,c
+    real colvector keys,ord,ix,block,cohorts
+    real matrix ranges,Z,inverse,fit
+    real rowvector test
+    G=rows(a); T=rows(times); q=1+cols(X)
+    P.K=cols(X); P.times=times
+    P.n=J(G*T,1,0); P.means=J(G*T,1,.)
+    P.xbar=P.coef=J(G*T,q,0); P.nullspace=J(G*T*q,q,0)
+    P.delta=J(G*T,T,.)
+    keys=(s:-1)*T+ti; ord=order((keys,(1::rows(keys))),(1,2)); ranges=panelsetup(keys[ord],1)
+    fit=J(G*T,2,.)
+    for(h=1;h<=rows(ranges);h++) {
+        ix=ord[|ranges[h,1]\ranges[h,2]|]; j=keys[ix[1]]
+        fit[j,.]=ranges[h,.]; P.n[j]=rows(ix); P.means[j]=mean(y[ix])
+        if(kind==2) {
+            Z=(J(rows(ix),1,1),X[ix,.]); inverse=pinv(Z)
+            P.coef[j,.]=(inverse*y[ix])'; P.xbar[j,.]=mean(Z)
+            block=((j-1)*q+1::j*q); P.nullspace[block,.]=I(q)-inverse*Z
+        }
+    }
+    if(kind==1 | !P.K) {
+        cohorts=uniqrows(sort(select(a,a:>0),1))
+        for(c=1;c<=rows(cohorts);c++) {
+            ix=selectindex(times:<cohorts[c]); if(!rows(ix)) continue
+            b=ix[rows(ix)]
+            for(t=b+1;t<=T;t++) for(i=1;i<=G;i++) {
+                preid=(i-1)*T+b; postid=(i-1)*T+t
+                if(!P.n[preid] | !P.n[postid]) continue
+                if(!P.K) P.delta[i+(t-1)*G,b]=P.means[postid]-P.means[preid]
+                else {
+                    ix=(ord[|fit[preid,1]\fit[preid,2]|]\ord[|fit[postid,1]\fit[postid,2]|])
+                    Z=(J(rows(ix),1,1),ti[ix]:==t,X[ix,.]); inverse=pinv(Z)
+                    test=I(cols(Z))[2,.]
+                    if(max(abs(test-inverse[2,.]*Z))<=1e-9) P.delta[i+(t-1)*G,b]=inverse[2,.]*y[ix]
+                }
+            }
+        }
+    }
+    return(P)
+}
+
+real matrix _sundid_prepared_cells(struct _sundid_moments scalar P, real colvector a, real scalar kind, real scalar omit, real scalar cohortfirst)
+{
+    real scalar G,T,q,j,t,c,b,i,h,postid,preid,weight,effect,eligible
+    real colvector times, active, controls, cohorts, orderidx, keys, ix, block, treated
+    real colvector n, means, delta, usable, cw
+    real rowvector target, test
+    real matrix ranges, Z, fit, inverse, coef, nullspace, localmean, result
+    G=rows(a); T=rows(P.times); q=1+P.K
+    times=P.times
+    active=selectindex((1::G):!=omit)
+    controls=select(active,a[active]:==0)
+    cohorts=uniqrows(sort(select(a[active],a[active]:>0),1))
+    result=J(0,8,.)
+    if (!rows(controls) | !rows(cohorts)) return(result)
+    n=P.n; means=P.means; localmean=P.xbar; coef=P.coef; nullspace=P.nullspace
+    for (c=1;c<=rows(cohorts);c++) {
+        ix=selectindex(times:<cohorts[c])
+        if (!rows(ix)) continue
+        b=ix[rows(ix)]
+        treated=select(active,a[active]:==cohorts[c])
+        for (t=1;t<=T;t++) {
+            if (times[t]<cohorts[c]) continue
+            delta=J(G,1,.)
+            if (kind==1 | !P.K) {
+                for (h=1;h<=rows(active);h++) {
+                    i=active[h]; delta[i]=P.delta[i+(t-1)*G,b]
+                }
+            }
+            eligible=rows(result)+1
+            for (h=1;h<=rows(treated);h++) {
+                i=treated[h]; postid=(i-1)*T+t; preid=(i-1)*T+b
+                if (!n[preid] | !n[postid]) continue
+                if (kind==2 & P.K>0) {
+                    target=localmean[postid,.]
+                    delta=J(G,1,.)
+                    ix=(i\controls)
+                    for (j=1;j<=rows(ix);j++) {
+                        preid=(ix[j]-1)*T+b; postid=(ix[j]-1)*T+t
+                        if (!n[preid] | !n[postid]) continue
+                        if (max(abs(target*nullspace[| (preid-1)*q+1,1 \ preid*q,q |]))>1e-9*max((1,max(abs(target))))) continue
+                        if (max(abs(target*nullspace[| (postid-1)*q+1,1 \ postid*q,q |]))>1e-9*max((1,max(abs(target))))) continue
+                        delta[ix[j]]=target*(coef[postid,.]-coef[preid,.])'
+                    }
+                }
+                if (delta[i]>=.) continue
+                usable=select(controls,delta[controls]:<.)
+                if (!rows(usable)) continue
+                cw=n[(usable:-1)*T:+t]+n[(usable:-1)*T:+b]
+                effect=delta[i]-sum(cw:*delta[usable])/sum(cw)
+                weight=n[(i-1)*T+t]
+                result=result\(i,cohorts[c],times[t],times[b],effect,weight,rows(usable),rows(controls))
+            }
+            if (cohortfirst & eligible<=rows(result)) {
+                ix=(eligible::rows(result)); treated=result[ix,1]
+                cw=n[(treated:-1)*T:+b]+n[(treated:-1)*T:+t]
+                result[ix,6]=sum(result[ix,6])*cw/sum(cw)
+                treated=select(active,a[active]:==cohorts[c])
+            }
+        }
+    }
+    return(result)
+}
+
+real matrix _sundid_prepared_result(struct _sundid_moments scalar P,
+    real colvector a, real scalar kind, real scalar omit, real scalar cohortfirst,real matrix keys)
+{
+    real matrix r
+
+    r=_sundid_prepared_cells(P,a,kind,omit,cohortfirst)
+    keys=r[,1..4]
+    if(!rows(r)) return((.,0))
+    return((sum(r[,5]:*r[,6])/sum(r[,6]),rows(r)))
 }
 
 real matrix _sundid_cells(real colvector y, real matrix X, real colvector s,
@@ -298,9 +426,10 @@ void _sundid_run(string scalar vars, string scalar timevar, string scalar svar,
     string scalar touse, string scalar assname, string scalar inf,
     real scalar reps, real scalar exact, real scalar kind, real scalar null, real scalar cohortfirst,
     string scalar resname, string scalar delname, string scalar drawname,
-     string scalar cellname, string scalar assout)
+     string scalar cellname, string scalar assout, string scalar diagname)
 {
-    real matrix YX,X,ass,cell,stats,check
+    struct _sundid_moments scalar P
+    real matrix result,diag,termkeys,fullkeys,YX,X,ass,cell,stats,check
     real colvector y,s,rawtime,times,ti,a,gv,dv,iv,ix,ds,pos,labels,ids
     real rowvector jk
     real scalar G,T,N,i,t,g,B,r,est,betap,bhits,tol,bstatus,space
@@ -364,14 +493,31 @@ void _sundid_run(string scalar vars, string scalar timevar, string scalar svar,
     }
     if (sum(a:>0)==0 | sum(a:==0)==0)
         _sundid_fail("IDENTIFICATION_FAILURE: treated and never clusters required")
-    cell=_sundid_cells(y,X,s,ti,times,a,kind,0,cohortfirst)
+    P=_sundid_prepare(y,X,s,ti,times,a,kind)
+    cell=_sundid_prepared_cells(P,a,kind,0,cohortfirst)
     if (rows(cell)==0) _sundid_fail("IDENTIFICATION_FAILURE: no estimable treated state-year comparison")
     est=sum(cell[,5]:*cell[,6])/sum(cell[,6])
     cell=(cell[,1..6],cell[,6]/sum(cell[,6]),cell[,7..8])
     jk=J(1,4+G,.); betap=.; bhits=.; B=0
     bstatus=.
-    if (strpos(inf,"jackknife"))
-        jk=_sundid_jk(y,X,s,ti,times,a,kind,null,cohortfirst)
+    fullkeys=cell[,1..4]
+    diag=J(G,5,.)
+    if (strpos(inf,"jackknife")) {
+        for(i=1;i<=G;i++) {
+            result=_sundid_prepared_result(P,a,kind,i,cohortfirst,termkeys)
+            jk[4+i]=result[1,1]
+            diag[i,.]=(i,result[1,1],result[1,1]>=.,result[1,2],rows(termkeys)!=rows(fullkeys))
+            if(!diag[i,5]) diag[i,5]=any(termkeys:!=fullkeys)
+        }
+        jk[4]=1
+        if(!hasmissing(jk[5..4+G])) {
+            jk[1]=sqrt((G-1)/G*sum((jk[5..4+G]:-mean(jk[5..4+G]')):^2))
+            if(jk[1]<=64*epsilon(1)*max((1,abs(est),max(abs(jk[5..4+G]))))) jk[4]=2
+            else {
+                jk[2]=(est-null)/jk[1]; jk[3]=2*ttail(G-1,abs(jk[2])); jk[4]=0
+            }
+        }
+    }
     ass=J(1,G,.); stats=J(1,1,.)
     if (strpos(inf,"ri_beta")) {
         if (null!=0) _sundid_fail("UNSUPPORTED: randomization supports zero null only")
@@ -388,7 +534,8 @@ void _sundid_run(string scalar vars, string scalar timevar, string scalar svar,
         }
         stats=J(B,1,.)
         for (r=1;r<=B;r++) {
-            stats[r,1]=_sundid_point(y,X,s,ti,times,ass[r,.]',kind,0,cohortfirst)
+            result=_sundid_prepared_result(P,ass[r,.]',kind,0,cohortfirst,termkeys)
+            stats[r,1]=result[1,1]
         }
         bhits=0; bstatus=0
         for (r=1;r<=B;r++) {
@@ -404,6 +551,7 @@ void _sundid_run(string scalar vars, string scalar timevar, string scalar svar,
     space=round(exp(space))
     st_matrix(resname,(est,N,G,jk[1..3],G-1,betap,bhits,B,jk[4],bstatus,space))
     st_matrix(delname,jk[5..4+G]')
+    st_matrix(diagname,diag)
     st_matrix(drawname,stats)
     st_matrix(cellname,cell)
     st_matrix(assout,ass)
